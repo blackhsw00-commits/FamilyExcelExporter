@@ -31,4 +31,9 @@ for i, r in enumerate(f["Summary"].iter_rows(min_row=2)):
     assert r[0].value == "-" and r[5].value == f"error {i}" == f[r[3].value]["B2"].value
     assert r[3].hyperlink.location == f"'{r[3].value}'!A1"
 print("all failed x60: OK")
+a = load_workbook(sys.argv[1] + ".aborted.xlsx")
+assert a.sheetnames == ["Summary", "DONE_PXX"]
+u = [[c.value for c in r] for r in a["Summary"].iter_rows(min_row=3)]
+assert [r[2] for r in u] == ["left1", "left2"] and all(r[5].startswith("미처리") and r[3] is None for r in u), u
+print("aborted: OK")
 print("EXCEL TEST OK")

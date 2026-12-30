@@ -101,28 +101,40 @@ namespace FamilyExcelExporter
 
             var log = new FailureLog(excelPath);
             var results = new List<FileResult>();
-            bool cancelled;
+            bool aborted = false;
+            RevitFileAnalyzer analyzer;
             string savedPath = null;
             string saveError = null;
 
             using (var progress = new ProgressWindow(files.Length))
             {
-                using (var analyzer = new RevitFileAnalyzer(uiapp, log))
+                using (analyzer = new RevitFileAnalyzer(uiapp, log))
                 {
                     for (int i = 0; i < files.Length && !progress.CancelRequested; i++)
                     {
+                        // 닫히지 않은 문서가 남아 있으면 다음 파일을 열지 않고 중단
+                        if (!analyzer.RetryUnclosed())
+                        {
+                            aborted = true;
+                            break;
+                        }
                         progress.Report(i, Path.GetFileName(files[i]));
                         results.Add(analyzer.Analyze(files[i]));
                     }
                 }
 
-                cancelled = results.Count < files.Length;
+                string[] unprocessed = aborted ? files.Skip(results.Count).ToArray() : new string[0];
+                if (aborted)
+                {
+                    log.Write("처리 중단", "닫히지 않은 문서가 있어 다음 " + unprocessed.Length
+                        + "개 파일을 처리하지 않았습니다.\n" + string.Join("\n", unprocessed));
+                }
 
                 // 처리 결과가 0건이어도 Summary 시트가 있는 엑셀을 저장
                 progress.ReportSaving(results.Count);
                 try
                 {
-                    savedPath = ExcelReport.Save(results, excelPath);
+                    savedPath = ExcelReport.Save(results, excelPath, unprocessed);
                 }
                 catch (Exception ex)
                 {
@@ -131,19 +143,29 @@ namespace FamilyExcelExporter
                 }
             }
 
-            ShowResult(files.Length, results, cancelled, savedPath, saveError, log);
+            ShowResult(files.Length, results, aborted, analyzer.UnclosedMessages, savedPath, saveError, log);
             return saveError == null ? Result.Succeeded : Result.Failed;
         }
 
-        private static void ShowResult(int total, List<FileResult> results, bool cancelled,
-            string savedPath, string saveError, FailureLog log)
+        private static void ShowResult(int total, List<FileResult> results, bool aborted,
+            List<string> unclosed, string savedPath, string saveError, FailureLog log)
         {
             int failed = results.Count(r => !r.Success);
+            int remaining = total - results.Count;
+            bool cancelled = !aborted && remaining > 0;
             var sb = new StringBuilder();
             sb.AppendLine("선택 파일: " + total + "개");
             sb.AppendLine("성공: " + (results.Count - failed) + "개");
             sb.AppendLine("실패: " + failed + "개");
-            if (cancelled) sb.AppendLine("취소로 미처리: " + (total - results.Count) + "개");
+            if (cancelled) sb.AppendLine("취소로 미처리: " + remaining + "개");
+            if (aborted) sb.AppendLine("문서 닫기 실패로 미처리: " + remaining + "개");
+            if (unclosed.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("닫히지 않은 문서:");
+                foreach (string m in unclosed) sb.AppendLine("- " + m);
+                sb.AppendLine("Revit을 재시작한 뒤 다시 실행하십시오.");
+            }
             sb.AppendLine();
             if (savedPath != null) sb.AppendLine("엑셀: " + savedPath);
             else sb.AppendLine("엑셀 저장 실패: " + saveError);
@@ -153,6 +175,7 @@ namespace FamilyExcelExporter
             var dialog = new TaskDialog(Title)
             {
                 MainInstruction = saveError != null ? "엑셀 저장에 실패했습니다."
+                    : aborted ? "문서를 닫지 못해 처리를 중단했습니다."
                     : cancelled ? "사용자 요청으로 중단했습니다." : "처리가 완료되었습니다.",
                 MainContent = sb.ToString(),
                 CommonButtons = TaskDialogCommonButtons.Close
@@ -244,7 +267,7 @@ namespace FamilyExcelExporter
         private readonly RevitApp _app;
         private readonly FailureLog _log;
         private readonly List<string> _messages = new List<string>();
-        private readonly List<Document> _unclosed = new List<Document>();
+        private readonly List<UnclosedDocument> _unclosed = new List<UnclosedDocument>();
         private readonly string _tempFolder =
             Path.Combine(Path.GetTempPath(), "FamilyExcelExporter_" + Guid.NewGuid().ToString("N"));
 
@@ -269,7 +292,11 @@ namespace FamilyExcelExporter
         {
             try
             {
-                RetryUnclosed();
+                if (!RetryUnclosed())
+                {
+                    foreach (UnclosedDocument u in _unclosed)
+                        _log.Write(u.Path, "종료 시 재시도에도 문서가 닫히지 않음: " + u.Reason);
+                }
                 DeleteTemp();
             }
             finally
@@ -289,7 +316,6 @@ namespace FamilyExcelExporter
         {
             var result = new FileResult { FileName = Path.GetFileNameWithoutExtension(path) };
             Document doc = null;
-            RetryUnclosed();
             _messages.Clear();
 
             try
@@ -310,7 +336,7 @@ namespace FamilyExcelExporter
                     string closeError = TryClose(doc);
                     if (closeError != null)
                     {
-                        _unclosed.Add(doc);
+                        _unclosed.Add(new UnclosedDocument { Document = doc, Path = path, Reason = closeError });
                         Fail(result, path, "파일 닫기 실패: " + closeError, "파일 닫기 실패: " + closeError);
                     }
                 }
@@ -342,10 +368,28 @@ namespace FamilyExcelExporter
             }
         }
 
-        // 닫히지 않은 문서는 다음 파일을 열기 전과 종료 시 다시 닫아 메모리 누적 방지
-        private void RetryUnclosed()
+        // 이 애드인이 열었으나 닫지 못한 문서를 다시 닫음. 남은 문서가 없으면 true
+        public bool RetryUnclosed()
         {
-            _unclosed.RemoveAll(d => TryClose(d) == null);
+            _unclosed.RemoveAll(u =>
+            {
+                string reason = TryClose(u.Document);
+                if (reason != null) u.Reason = reason;
+                return reason == null;
+            });
+            return _unclosed.Count == 0;
+        }
+
+        public List<string> UnclosedMessages
+        {
+            get { return _unclosed.Select(u => Path.GetFileName(u.Path) + ": " + u.Reason).ToList(); }
+        }
+
+        private sealed class UnclosedDocument
+        {
+            public Document Document;
+            public string Path;
+            public string Reason;
         }
 
         // 항상 디스크에 저장된 내용을 분석. 이미 열린 문서는 건드리지 않고 임시 복사본을 사용
@@ -520,7 +564,7 @@ namespace FamilyExcelExporter
     {
         private const string SummaryName = "Summary";
 
-        public static string Save(List<FileResult> results, string path)
+        public static string Save(List<FileResult> results, string path, string[] unprocessed = null)
         {
             using (var wb = new XLWorkbook())
             {
@@ -530,7 +574,7 @@ namespace FamilyExcelExporter
                 AssignSheetNames(results);
                 IXLWorksheet summary = wb.Worksheets.Add(SummaryName);
                 foreach (FileResult r in results) WriteFileSheet(wb.Worksheets.Add(r.SheetName), r);
-                WriteSummary(wb, summary, results);
+                WriteSummary(wb, summary, results, unprocessed ?? new string[0]);
 
                 try
                 {
@@ -573,7 +617,8 @@ namespace FamilyExcelExporter
             Finish(ws, row - 1, 4);
         }
 
-        private static void WriteSummary(XLWorkbook wb, IXLWorksheet ws, List<FileResult> results)
+        private static void WriteSummary(XLWorkbook wb, IXLWorksheet ws, List<FileResult> results,
+            string[] unprocessed)
         {
             WriteHeader(ws, "그룹", "그룹 내 파일 수", "원본 파일명", "시트명", "추출 항목 수", "상태");
 
@@ -601,6 +646,15 @@ namespace FamilyExcelExporter
                 ws.Cell(row, 1).Value = "-";
                 WriteSummaryRow(wb, ws, row, r);
                 ws.Range(row, 1, row, 6).Style.Font.FontColor = XLColor.Red;
+                row++;
+            }
+
+            // 문서 닫기 실패로 중단되어 열지 않은 파일 (개별 시트 없음)
+            foreach (string file in unprocessed)
+            {
+                ws.Cell(row, 1).Value = "-";
+                ws.Cell(row, 3).Value = Clean(Path.GetFileNameWithoutExtension(file));
+                ws.Cell(row, 6).Value = "미처리 (문서 닫기 실패로 중단)";
                 row++;
             }
             Finish(ws, row - 1, 6);

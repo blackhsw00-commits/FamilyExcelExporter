@@ -46,6 +46,9 @@ public static class ExcelTest
             f.Add(r);
         }
         ExcelReport.Save(f, output + ".failed.xlsx");
+        List<FileResult> one = new List<FileResult>();
+        one.Add(Make("V-1L_DONE_PXX_X_S0", "k", 1));
+        ExcelReport.Save(one, output + ".aborted.xlsx", new string[] { "C:\\x\\left1.rvt", "C:\\x\\left2.rvt" });
         return ExcelReport.Save(l, output);
     }
 }
