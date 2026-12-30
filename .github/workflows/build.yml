@@ -1,0 +1,35 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        run: dotnet build FamilyExcelExporter.csproj -c Release
+      - name: Excel test
+        shell: powershell
+        run: |
+          .github/ci/excel-test.ps1 -Bin bin/Release -Out "$env:RUNNER_TEMP\test.xlsx"
+          $env:PYTHONUTF8 = '1'
+          python -m pip install -q openpyxl
+          python .github/ci/check_excel.py "$env:RUNNER_TEMP\test.xlsx"
+          if ($LASTEXITCODE -ne 0) { throw "Excel check failed" }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/FamilyExcelExporter | Out-Null
+          Copy-Item FamilyExcelExporter.addin dist/
+          Copy-Item bin/Release/*.dll dist/FamilyExcelExporter/
+          if (Test-Path dist/FamilyExcelExporter/RevitAPI*.dll) { throw "Revit API DLL must not be packaged" }
+          Get-ChildItem -Recurse dist | Select-Object FullName, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FamilyExcelExporter-Revit2023
+          path: dist
+          if-no-files-found: error

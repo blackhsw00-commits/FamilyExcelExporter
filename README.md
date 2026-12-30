@@ -1,0 +1,18 @@
+# FamilyExcelExporter (Revit 2023)
+
+여러 `.rvt` 파일의 모델 패밀리/타입/배치개수를 엑셀 1개로 추출하는 애드인입니다.
+
+## 설치
+
+1. Actions 탭의 최신 `build` 실행에서 `FamilyExcelExporter-Revit2023` 다운로드
+2. zip 파일 우클릭 -> 속성 -> `차단 해제` 체크 -> 확인
+3. 압축을 풀어 나온 `FamilyExcelExporter.addin`과 `FamilyExcelExporter` 폴더를 `%AppData%\Autodesk\Revit\Addins\2023`에 넣기
+4. Revit 2023 재시작 -> `애드인` 탭 -> `외부 도구` -> `Family Excel Exporter`
+
+## 동작 기준
+
+- RVT 링크, CAD 링크, 상세 항목, 그룹은 제외
+- 미배치 타입도 목록과 그룹 비교에 포함
+- 실패가 있을 때만 엑셀과 같은 폴더에 `엑셀이름_실패로그_날짜_시간.txt` 생성
+- 취소하면 현재 파일까지 처리한 뒤 그때까지의 결과를 저장
+- Revit에 이미 열려 있는 파일은 열린 상태 그대로 분석하고 닫지 않음

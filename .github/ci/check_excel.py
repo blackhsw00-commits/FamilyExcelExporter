@@ -1,0 +1,24 @@
+import sys
+from openpyxl import load_workbook
+
+wb = load_workbook(sys.argv[1])
+assert wb.sheetnames == ["Summary", "SOLO_PXX", "UYSAX_PXX", "UYSAX_PXX_1", "O'Neil file", "BAD_PXX"], wb.sheetnames
+s = wb["Summary"]
+rows = [[c.value for c in r] for r in s.iter_rows()]
+for r in rows:
+    print(r)
+assert rows[0] == ["그룹", "그룹 내 파일 수", "원본 파일명", "시트명", "추출 항목 수", "상태"]
+assert [r[0] for r in rows[1:]] == ["Group 1", "Group 1", "Group 2", "Group 3", "-"]
+assert rows[1][1] == 2 and rows[1][4] == 3000 and rows[1][5] == "성공"
+assert rows[5][5] == "cannot open"
+for i in range(2, 7):
+    c = s.cell(i, 4)
+    assert c.hyperlink.location == "'" + c.value.replace("'", "''") + "'!A1", c.hyperlink.location
+for ws in wb:
+    assert ws.auto_filter.ref and ws["A1"].font.b and ws["A1"].fill.fgColor.rgb, ws.title
+    print(ws.title, ws.auto_filter.ref, {k: round(d.width, 1) for k, d in ws.column_dimensions.items()})
+d = wb["UYSAX_PXX"]
+assert [c.value for c in d[1]] == ["카테고리", "패밀리명", "타입명", "배치개수"]
+assert d["C2"].value == "=T0" and d["C2"].data_type in ("s", "f") and d["D2"].value == 0
+assert d.max_row == 3001
+print("EXCEL TEST OK")

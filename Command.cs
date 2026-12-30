@@ -1,0 +1,708 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Threading;
+using Autodesk.Revit.Attributes;
+using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Events;
+using Autodesk.Revit.UI;
+using Autodesk.Revit.UI.Events;
+using ClosedXML.Excel;
+using RevitApp = Autodesk.Revit.ApplicationServices.Application;
+using WF = System.Windows.Forms;
+using SD = System.Drawing;
+
+namespace FamilyExcelExporter
+{
+    // =====================================================================
+    // 명령
+    // =====================================================================
+    public class CommandAvailability : IExternalCommandAvailability
+    {
+        // 열린 문서가 없어도 실행 가능
+        public bool IsCommandAvailable(UIApplication applicationData, CategorySet selectedCategories)
+        {
+            return true;
+        }
+    }
+
+    [Transaction(TransactionMode.Manual)]
+    [Regeneration(RegenerationOption.Manual)]
+    public class Command : IExternalCommand
+    {
+        private const string Title = "Family Excel Exporter";
+
+        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
+        {
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveFromAddinFolder;
+            try
+            {
+                return Run(commandData.Application);
+            }
+            catch (Exception ex)
+            {
+                TaskDialog.Show(Title, "오류로 중단되었습니다.\n\n" + ex.Message);
+                return Result.Failed;
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.AssemblyResolve -= ResolveFromAddinFolder;
+            }
+        }
+
+        // ClosedXML 하위 DLL의 버전 차이를 애드인 폴더의 DLL로 해결
+        private static Assembly ResolveFromAddinFolder(object sender, ResolveEventArgs args)
+        {
+            string name = new AssemblyName(args.Name).Name;
+            string folder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            string path = Path.Combine(folder, name + ".dll");
+            return File.Exists(path) ? Assembly.LoadFrom(path) : null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Result Run(UIApplication uiapp)
+        {
+            var owner = new WindowOwner(uiapp.MainWindowHandle);
+            string[] files;
+            string excelPath;
+
+            using (var open = new WF.OpenFileDialog())
+            {
+                open.Title = "분석할 RVT 파일 선택";
+                open.Filter = "Revit Files (*.rvt)|*.rvt";
+                open.Multiselect = true;
+                if (open.ShowDialog(owner) != WF.DialogResult.OK) return Result.Cancelled;
+                files = open.FileNames
+                    .OrderBy(Path.GetFileName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToArray();
+            }
+
+            using (var save = new WF.SaveFileDialog())
+            {
+                save.Title = "엑셀 저장 위치 지정";
+                save.Filter = "Excel Workbook (*.xlsx)|*.xlsx";
+                save.DefaultExt = "xlsx";
+                save.FileName = "FamilyList.xlsx";
+                if (save.ShowDialog(owner) != WF.DialogResult.OK) return Result.Cancelled;
+                excelPath = save.FileName;
+            }
+
+            // 장시간 분석 후 저장에 실패하지 않도록 먼저 확인
+            if (IsLocked(excelPath))
+            {
+                TaskDialog.Show(Title, "저장할 엑셀 파일이 열려 있거나 쓸 수 없습니다.\n파일을 닫은 뒤 다시 실행하십시오.\n\n" + excelPath);
+                return Result.Cancelled;
+            }
+
+            var log = new FailureLog(excelPath);
+            var results = new List<FileResult>();
+            bool cancelled;
+            string savedPath = null;
+            string saveError = null;
+
+            using (var progress = new ProgressWindow(files.Length))
+            {
+                using (var analyzer = new RevitFileAnalyzer(uiapp, log))
+                {
+                    for (int i = 0; i < files.Length && !progress.CancelRequested; i++)
+                    {
+                        progress.Report(i, Path.GetFileName(files[i]));
+                        results.Add(analyzer.Analyze(files[i]));
+                    }
+                }
+
+                cancelled = results.Count < files.Length;
+
+                if (results.Count > 0)
+                {
+                    progress.ReportSaving(results.Count);
+                    try
+                    {
+                        savedPath = ExcelReport.Save(results, excelPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        saveError = ex.Message;
+                        log.Write(excelPath, "엑셀 저장 실패: " + ex);
+                    }
+                }
+            }
+
+            ShowResult(files.Length, results, cancelled, savedPath, saveError, log);
+            return saveError == null ? Result.Succeeded : Result.Failed;
+        }
+
+        private static void ShowResult(int total, List<FileResult> results, bool cancelled,
+            string savedPath, string saveError, FailureLog log)
+        {
+            int failed = results.Count(r => !r.Success);
+            var sb = new StringBuilder();
+            sb.AppendLine("선택 파일: " + total + "개");
+            sb.AppendLine("성공: " + (results.Count - failed) + "개");
+            sb.AppendLine("실패: " + failed + "개");
+            if (cancelled) sb.AppendLine("취소로 미처리: " + (total - results.Count) + "개");
+            sb.AppendLine();
+            if (savedPath != null) sb.AppendLine("엑셀: " + savedPath);
+            else if (saveError != null) sb.AppendLine("엑셀 저장 실패: " + saveError);
+            else sb.AppendLine("처리된 파일이 없어 엑셀을 만들지 않았습니다.");
+            if (log.Created) sb.AppendLine("실패 로그: " + log.FilePath);
+            if (log.WriteError != null) sb.AppendLine("로그 기록 실패: " + log.WriteError);
+
+            var dialog = new TaskDialog(Title)
+            {
+                MainInstruction = saveError != null ? "엑셀 저장에 실패했습니다."
+                    : cancelled ? "사용자 요청으로 중단했습니다." : "처리가 완료되었습니다.",
+                MainContent = sb.ToString(),
+                CommonButtons = TaskDialogCommonButtons.Close
+            };
+            dialog.Show();
+        }
+
+        private static bool IsLocked(string path)
+        {
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) return false;
+            }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+
+        private sealed class WindowOwner : WF.IWin32Window
+        {
+            public WindowOwner(IntPtr handle) { Handle = handle; }
+            public IntPtr Handle { get; }
+        }
+    }
+
+    // =====================================================================
+    // 데이터
+    // =====================================================================
+    public sealed class TypeRow
+    {
+        public string Category;
+        public string Family;
+        public string Type;
+        public int Count;
+    }
+
+    public sealed class FileResult
+    {
+        public string FileName;
+        public string SheetName;
+        public string Error;
+        public string GroupKey = "";
+        public List<TypeRow> Rows = new List<TypeRow>();
+        public bool Success { get { return Error == null; } }
+    }
+
+    // =====================================================================
+    // 실패 로그 (엑셀과 같은 폴더, 실패가 있을 때만 생성)
+    // =====================================================================
+    public sealed class FailureLog
+    {
+        public FailureLog(string excelPath)
+        {
+            string name = Path.GetFileNameWithoutExtension(excelPath) + "_실패로그_"
+                + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".txt";
+            FilePath = Path.Combine(Path.GetDirectoryName(excelPath), name);
+        }
+
+        public string FilePath { get; }
+        public bool Created { get; private set; }
+        public string WriteError { get; private set; }
+
+        // 도중에 Revit이 종료되어도 남도록 발생 즉시 기록
+        public void Write(string target, string reason)
+        {
+            try
+            {
+                string time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                File.AppendAllText(FilePath,
+                    "[" + time + "] " + target + Environment.NewLine
+                    + "    " + reason.Replace("\r\n", "\n").Replace("\n", Environment.NewLine + "    ")
+                    + Environment.NewLine + Environment.NewLine,
+                    new UTF8Encoding(true));
+                Created = true;
+            }
+            catch (Exception ex)
+            {
+                WriteError = ex.Message;
+            }
+        }
+    }
+
+    // =====================================================================
+    // RVT 열기 및 추출
+    // =====================================================================
+    public sealed class RevitFileAnalyzer : IDisposable
+    {
+        private readonly UIApplication _uiapp;
+        private readonly RevitApp _app;
+        private readonly FailureLog _log;
+        private readonly List<string> _messages = new List<string>();
+
+        public RevitFileAnalyzer(UIApplication uiapp, FailureLog log)
+        {
+            _uiapp = uiapp;
+            _app = uiapp.Application;
+            _log = log;
+            _uiapp.DialogBoxShowing += OnDialogBoxShowing;
+            _app.FailuresProcessing += OnFailuresProcessing;
+        }
+
+        public void Dispose()
+        {
+            _uiapp.DialogBoxShowing -= OnDialogBoxShowing;
+            _app.FailuresProcessing -= OnFailuresProcessing;
+        }
+
+        public FileResult Analyze(string path)
+        {
+            var result = new FileResult { FileName = Path.GetFileNameWithoutExtension(path) };
+            Document doc = null;
+            bool openedHere = false;
+            _messages.Clear();
+
+            try
+            {
+                doc = FindOpenDocument(path);
+                if (doc == null)
+                {
+                    doc = OpenDocument(path);
+                    openedHere = true;
+                }
+                if (doc == null) throw new InvalidOperationException("파일을 열 수 없습니다.");
+                Extract(doc, result);
+            }
+            catch (Exception ex)
+            {
+                result.Rows.Clear();
+                result.GroupKey = "";
+                result.Error = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+                string detail = ex.GetType().Name + ": " + ex.Message;
+                if (_messages.Count > 0) detail += "\n열기 중 메시지: " + string.Join(" / ", _messages.Distinct());
+                _log.Write(path, detail);
+            }
+            finally
+            {
+                if (openedHere && doc != null)
+                {
+                    try
+                    {
+                        doc.Close(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Write(path, "파일 닫기 실패: " + ex.Message);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private Document FindOpenDocument(string path)
+        {
+            foreach (Document d in _app.Documents)
+            {
+                if (string.Equals(d.PathName, path, StringComparison.OrdinalIgnoreCase)) return d;
+            }
+            return null;
+        }
+
+        private Document OpenDocument(string path)
+        {
+            bool workshared = false;
+            bool later = false;
+            try
+            {
+                using (BasicFileInfo info = BasicFileInfo.Extract(path))
+                {
+                    workshared = info.IsWorkshared;
+                    later = info.IsSavedInLaterVersion;
+                }
+            }
+            catch (Exception)
+            {
+                // 정보를 읽지 못하면 그대로 열어 실제 오류를 확인
+            }
+
+            if (later) throw new InvalidOperationException("Revit 2023보다 상위 버전에서 저장된 파일입니다.");
+            if (!workshared) return _app.OpenDocumentFile(path);
+
+            // 작업공유 파일이 섞여 있어도 원본 중앙 파일에 영향을 주지 않음
+            var options = new OpenOptions
+            {
+                DetachFromCentralOption = DetachFromCentralOption.DetachAndPreserveWorksets
+            };
+            return _app.OpenDocumentFile(ModelPathUtils.ConvertUserVisiblePathToModelPath(path), options);
+        }
+
+        private static void Extract(Document doc, FileResult result)
+        {
+            var counts = new Dictionary<ElementId, int>();
+            foreach (Element e in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+            {
+                Category category = e.Category;
+                if (category == null || category.CategoryType != CategoryType.Model) continue;
+                ElementId typeId = e.GetTypeId();
+                if (typeId == null || typeId == ElementId.InvalidElementId) continue;
+                counts.TryGetValue(typeId, out int n);
+                counts[typeId] = n + 1;
+            }
+
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Element e in new FilteredElementCollector(doc).WhereElementIsElementType())
+            {
+                if (!(e is ElementType et) || !IsTarget(et)) continue;
+
+                counts.TryGetValue(et.Id, out int count);
+                var row = new TypeRow
+                {
+                    Category = et.Category.Name ?? "",
+                    Family = et.FamilyName ?? "",
+                    Type = et.Name ?? "",
+                    Count = count
+                };
+                result.Rows.Add(row);
+
+                string key = row.Category + "|" + row.Family;
+                if (!(et is FamilySymbol)) key += "|" + row.Type;
+                keys.Add(key);
+            }
+
+            StringComparer order = StringComparer.CurrentCulture;
+            result.Rows = result.Rows
+                .OrderBy(r => r.Category, order)
+                .ThenBy(r => r.Family, order)
+                .ThenBy(r => r.Type, order)
+                .ToList();
+            result.GroupKey = string.Join("\n", keys.OrderBy(k => k, StringComparer.Ordinal));
+        }
+
+        private static bool IsTarget(ElementType et)
+        {
+            Category category = et.Category;
+            if (category == null || category.CategoryType != CategoryType.Model) return false;
+            if (et is RevitLinkType || et is CADLinkType || et is GroupType) return false;
+
+            int id = category.Id.IntegerValue;
+            return id != (int)BuiltInCategory.OST_RvtLinks
+                && id != (int)BuiltInCategory.OST_DetailComponents
+                && id != (int)BuiltInCategory.OST_IOSModelGroups;
+        }
+
+        // 파일 열기 중 나타나는 창 자동 닫기
+        private void OnDialogBoxShowing(object sender, DialogBoxShowingEventArgs e)
+        {
+            const int Ok = 1, Cancel = 2, No = 7, IgnoreAndContinue = 1002;
+
+            if (e is TaskDialogShowingEventArgs task)
+            {
+                _messages.Add(task.DialogId + " " + task.Message);
+                if (task.DialogId == "TaskDialog_Unresolved_References"
+                    && e.OverrideResult(IgnoreAndContinue)) return;
+            }
+            else if (e is MessageBoxShowingEventArgs box)
+            {
+                _messages.Add(box.Message);
+                int buttons = box.DialogType & 0xF;
+                bool yesNo = buttons == 3 || buttons == 4;
+                if (e.OverrideResult(yesNo ? No : Ok)) return;
+            }
+            else
+            {
+                _messages.Add(e.DialogId);
+            }
+
+            if (!e.OverrideResult(Ok)) e.OverrideResult(Cancel);
+        }
+
+        // 경고는 무시, 오류는 요소를 삭제하지 않고 해당 파일을 실패 처리
+        private void OnFailuresProcessing(object sender, FailuresProcessingEventArgs e)
+        {
+            FailuresAccessor accessor = e.GetFailuresAccessor();
+            bool hasError = false;
+            foreach (FailureMessageAccessor failure in accessor.GetFailureMessages())
+            {
+                if (failure.GetSeverity() == FailureSeverity.Warning)
+                {
+                    accessor.DeleteWarning(failure);
+                }
+                else
+                {
+                    hasError = true;
+                    _messages.Add(failure.GetDescriptionText());
+                }
+            }
+            e.SetProcessingResult(hasError
+                ? FailureProcessingResult.ProceedWithRollBack
+                : FailureProcessingResult.Continue);
+        }
+    }
+
+    // =====================================================================
+    // 엑셀 작성
+    // =====================================================================
+    public static class ExcelReport
+    {
+        private const string SummaryName = "Summary";
+
+        public static string Save(List<FileResult> results, string path)
+        {
+            using (var wb = new XLWorkbook())
+            {
+                wb.Style.Font.FontName = "Malgun Gothic";
+                wb.Style.Font.FontSize = 10;
+
+                AssignSheetNames(results);
+                IXLWorksheet summary = wb.Worksheets.Add(SummaryName);
+                foreach (FileResult r in results) WriteFileSheet(wb.Worksheets.Add(r.SheetName), r);
+                WriteSummary(wb, summary, results);
+
+                try
+                {
+                    wb.SaveAs(path);
+                    return path;
+                }
+                catch (IOException)
+                {
+                    // 분석 중 엑셀 파일이 열린 경우 다른 이름으로 저장
+                    string alternative = Path.Combine(Path.GetDirectoryName(path),
+                        Path.GetFileNameWithoutExtension(path) + "_"
+                        + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".xlsx");
+                    wb.SaveAs(alternative);
+                    return alternative;
+                }
+            }
+        }
+
+        private static void WriteFileSheet(IXLWorksheet ws, FileResult r)
+        {
+            if (!r.Success)
+            {
+                WriteHeader(ws, "파일명", "오류 메시지");
+                ws.Cell(2, 1).Value = Clean(r.FileName);
+                ws.Cell(2, 2).Value = Clean(r.Error);
+                Finish(ws, 2, 2);
+                return;
+            }
+
+            WriteHeader(ws, "카테고리", "패밀리명", "타입명", "배치개수");
+            int row = 2;
+            foreach (TypeRow t in r.Rows)
+            {
+                ws.Cell(row, 1).Value = Clean(t.Category);
+                ws.Cell(row, 2).Value = Clean(t.Family);
+                ws.Cell(row, 3).Value = Clean(t.Type);
+                ws.Cell(row, 4).Value = t.Count;
+                row++;
+            }
+            Finish(ws, row - 1, 4);
+        }
+
+        private static void WriteSummary(XLWorkbook wb, IXLWorksheet ws, List<FileResult> results)
+        {
+            WriteHeader(ws, "그룹", "그룹 내 파일 수", "원본 파일명", "시트명", "추출 항목 수", "상태");
+
+            var groups = results.Where(r => r.Success)
+                .GroupBy(r => r.GroupKey, StringComparer.Ordinal)
+                .Select(g => g.OrderBy(r => r.FileName, StringComparer.CurrentCulture).ToList())
+                .OrderByDescending(g => g.Count)
+                .ThenBy(g => g[0].FileName, StringComparer.CurrentCulture)
+                .ToList();
+
+            int row = 2;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                foreach (FileResult r in groups[i])
+                {
+                    ws.Cell(row, 1).Value = "Group " + (i + 1);
+                    ws.Cell(row, 2).Value = groups[i].Count;
+                    WriteSummaryRow(wb, ws, row, r);
+                    row++;
+                }
+            }
+
+            foreach (FileResult r in results.Where(x => !x.Success))
+            {
+                ws.Cell(row, 1).Value = "-";
+                WriteSummaryRow(wb, ws, row, r);
+                ws.Range(row, 1, row, 6).Style.Font.FontColor = XLColor.Red;
+                row++;
+            }
+            Finish(ws, row - 1, 6);
+        }
+
+        private static void WriteSummaryRow(XLWorkbook wb, IXLWorksheet ws, int row, FileResult r)
+        {
+            ws.Cell(row, 3).Value = Clean(r.FileName);
+            IXLCell link = ws.Cell(row, 4);
+            link.Value = r.SheetName;
+            link.SetHyperlink(new XLHyperlink("'" + r.SheetName.Replace("'", "''") + "'!A1"));
+            ws.Cell(row, 5).Value = r.Rows.Count;
+            ws.Cell(row, 6).Value = r.Success ? "성공" : Clean(r.Error);
+        }
+
+        private static void WriteHeader(IXLWorksheet ws, params string[] headers)
+        {
+            for (int i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
+            IXLRange range = ws.Range(1, 1, 1, headers.Length);
+            range.Style.Font.Bold = true;
+            range.Style.Fill.BackgroundColor = XLColor.LightSteelBlue;
+        }
+
+        private static void Finish(IXLWorksheet ws, int lastRow, int lastColumn)
+        {
+            ws.Range(1, 1, lastRow, lastColumn).SetAutoFilter();
+            ws.SheetView.FreezeRows(1);
+            ws.Columns(1, lastColumn).AdjustToContents();
+        }
+
+        // 첫 번째 '_'와 세 번째 '_' 사이 문자열 사용, 31자 이내, 중복 시 _1, _2
+        public static void AssignSheetNames(List<FileResult> results)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SummaryName, "History" };
+            foreach (FileResult r in results)
+            {
+                string[] parts = r.FileName.Split('_');
+                string raw = parts.Length >= 4 ? parts[1] + "_" + parts[2] : r.FileName;
+                string name = new string(raw.Where(c => "\\/?*[]:".IndexOf(c) < 0 && !char.IsControl(c)).ToArray());
+                name = Cut(name.Trim(' ', '\''), 31);
+                if (name.Length == 0) name = "Sheet";
+
+                string candidate = name;
+                for (int n = 1; !used.Add(candidate); n++)
+                {
+                    string suffix = "_" + n.ToString(CultureInfo.InvariantCulture);
+                    candidate = Cut(name, 31 - suffix.Length) + suffix;
+                }
+                r.SheetName = candidate;
+            }
+        }
+
+        private static string Cut(string s, int max)
+        {
+            return s.Length <= max ? s : s.Substring(0, max).TrimEnd(' ', '\'');
+        }
+
+        // 엑셀에 저장할 수 없는 제어 문자 제거 및 셀 길이 제한
+        private static string Clean(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string cleaned = new string(s.Where(c => c == '\n' || !char.IsControl(c)).ToArray());
+            return cleaned.Length <= 32000 ? cleaned : cleaned.Substring(0, 32000);
+        }
+    }
+
+    // =====================================================================
+    // 진행률 창 (별도 스레드: 파일을 여는 동안에도 취소 버튼 동작)
+    // =====================================================================
+    public sealed class ProgressWindow : IDisposable
+    {
+        private readonly Thread _thread;
+        private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
+        private readonly int _total;
+        private WF.Form _form;
+        private WF.Label _count;
+        private WF.Label _file;
+        private WF.ProgressBar _bar;
+        private WF.Button _cancel;
+        private volatile bool _cancelRequested;
+        private volatile bool _closing;
+
+        public ProgressWindow(int total)
+        {
+            _total = total;
+            _thread = new Thread(ThreadMain) { IsBackground = true, Name = "FamilyExcelExporter.Progress" };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+            _ready.Wait(5000);
+        }
+
+        public bool CancelRequested { get { return _cancelRequested; } }
+
+        public void Report(int done, string fileName)
+        {
+            Post(() =>
+            {
+                _bar.Value = done;
+                _count.Text = "진행: " + (done + 1) + " / " + _total;
+                _file.Text = fileName;
+            });
+        }
+
+        public void ReportSaving(int done)
+        {
+            Post(() =>
+            {
+                _bar.Value = done;
+                _count.Text = "엑셀 저장 중";
+                _file.Text = "";
+                _cancel.Enabled = false;
+            });
+        }
+
+        public void Dispose()
+        {
+            _closing = true;
+            Post(() => _form.Close());
+            _thread.Join(5000);
+        }
+
+        private void Post(Action action)
+        {
+            try
+            {
+                if (_form != null && _form.IsHandleCreated) _form.BeginInvoke(action);
+            }
+            catch (InvalidOperationException)
+            {
+                // 창이 이미 닫힌 경우
+            }
+        }
+
+        private void RequestCancel()
+        {
+            _cancelRequested = true;
+            _cancel.Enabled = false;
+            _cancel.Text = "취소 중";
+            _count.Text = "현재 파일까지 처리한 뒤 중단합니다.";
+        }
+
+        private void ThreadMain()
+        {
+            _form = new WF.Form
+            {
+                Text = "Family Excel Exporter",
+                ClientSize = new SD.Size(480, 135),
+                FormBorderStyle = WF.FormBorderStyle.FixedSingle,
+                MaximizeBox = false,
+                StartPosition = WF.FormStartPosition.CenterScreen,
+                TopMost = true,
+                Font = new SD.Font("Malgun Gothic", 9f)
+            };
+            _count = new WF.Label { Left = 15, Top = 12, Width = 450, Height = 20, Text = "준비 중" };
+            _file = new WF.Label { Left = 15, Top = 36, Width = 450, Height = 20, AutoEllipsis = true };
+            _bar = new WF.ProgressBar { Left = 15, Top = 62, Width = 450, Height = 20, Maximum = Math.Max(1, _total) };
+            _cancel = new WF.Button { Left = 375, Top = 95, Width = 90, Height = 28, Text = "취소" };
+            _cancel.Click += (s, e) => RequestCancel();
+            _form.Controls.AddRange(new WF.Control[] { _count, _file, _bar, _cancel });
+            _form.FormClosing += (s, e) =>
+            {
+                if (_closing) return;
+                e.Cancel = true;
+                if (_cancel.Enabled) RequestCancel();
+            };
+            _form.Shown += (s, e) => _ready.Set();
+            WF.Application.Run(_form);
+            _form.Dispose();
+        }
+    }
+}
