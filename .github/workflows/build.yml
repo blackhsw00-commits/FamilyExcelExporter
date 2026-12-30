@@ -27,6 +27,7 @@ jobs:
           Copy-Item FamilyExcelExporter.addin dist/
           Copy-Item bin/Release/*.dll dist/FamilyExcelExporter/
           if (Test-Path dist/FamilyExcelExporter/RevitAPI*.dll) { throw "Revit API DLL must not be packaged" }
+          if (Test-Path dist/FamilyExcelExporter/System.*.dll) { throw "System.* DLL conflicts with Revit" }
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
       - uses: actions/upload-artifact@v4
         with:

@@ -17,13 +17,14 @@ public static class ExcelTest
         };
         return Inner(output);
     }
+    static string[] special = { "=T0", "0123", "TRUE", "2020-01-01", "'q", "1/2" , "100%" };
     static FileResult Make(string name, string key, int rows)
     {
         FileResult r = new FileResult();
         r.FileName = name; r.GroupKey = key;
         for (int i = 0; i < rows; i++) {
             TypeRow t = new TypeRow();
-            t.Category = "\uBC30\uAD00"; t.Family = "\uBC30\uAD00 \uC720\uD615"; t.Type = "=T" + i; t.Count = i;
+            t.Category = "\uBC30\uAD00"; t.Family = "\uBC30\uAD00 \uC720\uD615"; t.Type = i < special.Length ? special[i] : "=T" + i; t.Count = i;
             r.Rows.Add(t);
         }
         return r;

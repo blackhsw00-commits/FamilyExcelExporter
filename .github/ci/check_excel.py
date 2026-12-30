@@ -19,7 +19,9 @@ for ws in wb:
     print(ws.title, ws.auto_filter.ref, {k: round(d.width, 1) for k, d in ws.column_dimensions.items()})
 d = wb["UYSAX_PXX"]
 assert [c.value for c in d[1]] == ["카테고리", "패밀리명", "타입명", "배치개수"]
-assert d["C2"].value == "=T0" and d["C2"].data_type in ("s", "f") and d["D2"].value == 0
+got = [d.cell(i, 3).value for i in range(2, 9)]
+assert got == ["=T0", "0123", "TRUE", "2020-01-01", "'q", "1/2", "100%"], got
+assert d["D2"].value == 0 and d["D3"].value == 1
 assert d.max_row == 3001
 
 e = load_workbook(sys.argv[1] + ".empty.xlsx")

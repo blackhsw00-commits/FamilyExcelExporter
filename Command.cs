@@ -598,8 +598,8 @@ namespace FamilyExcelExporter
             if (!r.Success)
             {
                 WriteHeader(ws, "파일명", "오류 메시지");
-                ws.Cell(2, 1).Value = Clean(r.FileName);
-                ws.Cell(2, 2).Value = Clean(r.Error);
+                ws.Cell(2, 1).SetValue(Clean(r.FileName));
+                ws.Cell(2, 2).SetValue(Clean(r.Error));
                 Finish(ws, 2, 2);
                 return;
             }
@@ -608,9 +608,9 @@ namespace FamilyExcelExporter
             int row = 2;
             foreach (TypeRow t in r.Rows)
             {
-                ws.Cell(row, 1).Value = Clean(t.Category);
-                ws.Cell(row, 2).Value = Clean(t.Family);
-                ws.Cell(row, 3).Value = Clean(t.Type);
+                ws.Cell(row, 1).SetValue(Clean(t.Category));
+                ws.Cell(row, 2).SetValue(Clean(t.Family));
+                ws.Cell(row, 3).SetValue(Clean(t.Type));
                 ws.Cell(row, 4).Value = t.Count;
                 row++;
             }
@@ -634,7 +634,7 @@ namespace FamilyExcelExporter
             {
                 foreach (FileResult r in groups[i])
                 {
-                    ws.Cell(row, 1).Value = "Group " + (i + 1);
+                    ws.Cell(row, 1).SetValue("Group " + (i + 1));
                     ws.Cell(row, 2).Value = groups[i].Count;
                     WriteSummaryRow(wb, ws, row, r);
                     row++;
@@ -643,7 +643,7 @@ namespace FamilyExcelExporter
 
             foreach (FileResult r in results.Where(x => !x.Success))
             {
-                ws.Cell(row, 1).Value = "-";
+                ws.Cell(row, 1).SetValue("-");
                 WriteSummaryRow(wb, ws, row, r);
                 ws.Range(row, 1, row, 6).Style.Font.FontColor = XLColor.Red;
                 row++;
@@ -652,9 +652,9 @@ namespace FamilyExcelExporter
             // 문서 닫기 실패로 중단되어 열지 않은 파일 (개별 시트 없음)
             foreach (string file in unprocessed)
             {
-                ws.Cell(row, 1).Value = "-";
-                ws.Cell(row, 3).Value = Clean(Path.GetFileNameWithoutExtension(file));
-                ws.Cell(row, 6).Value = "미처리 (문서 닫기 실패로 중단)";
+                ws.Cell(row, 1).SetValue("-");
+                ws.Cell(row, 3).SetValue(Clean(Path.GetFileNameWithoutExtension(file)));
+                ws.Cell(row, 6).SetValue("미처리 (문서 닫기 실패로 중단)");
                 row++;
             }
             Finish(ws, row - 1, 6);
@@ -662,17 +662,17 @@ namespace FamilyExcelExporter
 
         private static void WriteSummaryRow(XLWorkbook wb, IXLWorksheet ws, int row, FileResult r)
         {
-            ws.Cell(row, 3).Value = Clean(r.FileName);
+            ws.Cell(row, 3).SetValue(Clean(r.FileName));
             IXLCell link = ws.Cell(row, 4);
-            link.Value = r.SheetName;
-            link.SetHyperlink(new XLHyperlink("'" + r.SheetName.Replace("'", "''") + "'!A1"));
+            link.SetValue(r.SheetName);
+            link.Hyperlink = new XLHyperlink("'" + r.SheetName.Replace("'", "''") + "'!A1");
             ws.Cell(row, 5).Value = r.Rows.Count;
-            ws.Cell(row, 6).Value = r.Success ? "성공" : Clean(r.Error);
+            ws.Cell(row, 6).SetValue(r.Success ? "성공" : Clean(r.Error));
         }
 
         private static void WriteHeader(IXLWorksheet ws, params string[] headers)
         {
-            for (int i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).Value = headers[i];
+            for (int i = 0; i < headers.Length; i++) ws.Cell(1, i + 1).SetValue(headers[i]);
             IXLRange range = ws.Range(1, 1, 1, headers.Length);
             range.Style.Font.Bold = true;
             range.Style.Fill.BackgroundColor = XLColor.LightSteelBlue;

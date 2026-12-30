@@ -32,7 +32,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="ClosedXML" Version="0.105.0" />
+    <!-- 0.96 이상은 System.Memory를 사용하여 Revit에 로드된 버전과 충돌하므로 올리지 말 것 -->
+    <PackageReference Include="ClosedXML" Version="0.95.4" />
     <None Update="FamilyExcelExporter.addin" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
