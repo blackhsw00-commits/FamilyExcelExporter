@@ -524,11 +524,19 @@ namespace FamilyExcelExporter
         private void Extract(Document doc, FileResult result)
         {
             var counts = new Dictionary<ElementId, int>();
+            var cadTypes = new HashSet<ElementId>();
+            var cadCategories = new HashSet<ElementId>();
             foreach (Element e in new FilteredElementCollector(doc).WhereElementIsNotElementType())
             {
                 Category category = e.Category;
-                if (category == null || category.CategoryType != CategoryType.Model) continue;
                 ElementId typeId = e.GetTypeId();
+                if (e is ImportInstance)
+                {
+                    // 실제 CAD 가져오기/링크가 사용하는 타입과 전용 카테고리(양수 ID)를 기록
+                    if (typeId != null && typeId != ElementId.InvalidElementId) cadTypes.Add(typeId);
+                    if (category != null && category.Id.IntegerValue > 0) cadCategories.Add(category.Id);
+                }
+                if (category == null || (category.CategoryType != CategoryType.Model && !IsDetail(category))) continue;
                 if (typeId == null || typeId == ElementId.InvalidElementId) continue;
                 counts.TryGetValue(typeId, out int n);
                 counts[typeId] = n + 1;
@@ -537,7 +545,7 @@ namespace FamilyExcelExporter
             var keys = new HashSet<string>(StringComparer.Ordinal);
             foreach (Element e in new FilteredElementCollector(doc).WhereElementIsElementType())
             {
-                if (!(e is ElementType et) || !_kinds.Contains(Classify(et))) continue;
+                if (!(e is ElementType et) || !_kinds.Contains(Classify(et, cadTypes, cadCategories))) continue;
 
                 counts.TryGetValue(et.Id, out int count);
                 var row = new TypeRow
@@ -563,20 +571,24 @@ namespace FamilyExcelExporter
             result.GroupKey = string.Join("\n", keys.OrderBy(k => k, StringComparer.Ordinal));
         }
 
-        private static FamilyKind Classify(ElementType et)
+        private static FamilyKind Classify(ElementType et, HashSet<ElementId> cadTypes, HashSet<ElementId> cadCategories)
         {
             Category category = et.Category;
-            if (category == null || category.CategoryType != CategoryType.Model) return FamilyKind.None;
+            if (category == null) return FamilyKind.None;
+            if (IsDetail(category)) return FamilyKind.Detail;
+            if (category.CategoryType != CategoryType.Model) return FamilyKind.None;
 
             int id = category.Id.IntegerValue;
             if (et is RevitLinkType || id == (int)BuiltInCategory.OST_RvtLinks) return FamilyKind.None;
 
-            // 패밀리의 카테고리는 모두 내장(음수 ID). 양수 ID는 DWG 등 가져온 파일이 만든 카테고리
+            // CAD는 실제 가져오기 요소의 타입/전용 카테고리 또는 CAD 파일명으로 판정 (양수 ID만으로는 판정하지 않음)
             var symbol = et as FamilySymbol;
-            if (et is CADLinkType || id >= 0 || id == (int)BuiltInCategory.OST_ImportObjectStyles
-                || (symbol == null && (IsCadName(et.Name) || IsCadName(et.FamilyName)))) return FamilyKind.Cad;
+            if (et is CADLinkType || cadTypes.Contains(et.Id) || cadCategories.Contains(category.Id)
+                || id == (int)BuiltInCategory.OST_ImportObjectStyles
+                || (id > 0 && IsCadName(category.Name))
+                || (et.GetType() == typeof(ElementType) && (IsCadName(et.Name) || IsCadName(et.FamilyName))))
+                return FamilyKind.Cad;
 
-            if (id == (int)BuiltInCategory.OST_DetailComponents) return FamilyKind.Detail;
             if (symbol != null) return symbol.Family.IsInPlace ? FamilyKind.InPlace : FamilyKind.Loadable;
 
             // Project Browser의 '패밀리' 목록에 없는 항목
@@ -592,10 +604,17 @@ namespace FamilyExcelExporter
             return FamilyKind.System;
         }
 
+        private static bool IsDetail(Category category)
+        {
+            return category.Id.IntegerValue == (int)BuiltInCategory.OST_DetailComponents;
+        }
+
+        // "도면.dwg", 중복 시 붙는 "도면.dwg (2)" 형식
         private static bool IsCadName(string name)
         {
-            return name != null && new[] { ".dwg", ".dxf", ".dgn", ".sat", ".skp", ".3dm" }
-                .Any(x => name.EndsWith(x, StringComparison.OrdinalIgnoreCase));
+            return name != null && System.Text.RegularExpressions.Regex.IsMatch(name,
+                @"\.(dwg|dxf|dgn|sat|skp|3dm)(\s*\(\d+\))?$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
         // 파일 열기 중 나타나는 창 자동 닫기
