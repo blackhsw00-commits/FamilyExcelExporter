@@ -38,6 +38,14 @@ public static class ExcelTest
         FileResult bad = Make("V-3L_BAD_PXX_X_S0", "", 0);
         bad.Error = "cannot open";
         l.Add(bad);
+        ExcelReport.Save(new List<FileResult>(), output + ".empty.xlsx");
+        List<FileResult> f = new List<FileResult>();
+        for (int i = 0; i < 60; i++) {
+            FileResult r = Make("V-1L_FAIL_PXX_X_S" + i, "", 0);
+            r.Error = "error " + i;
+            f.Add(r);
+        }
+        ExcelReport.Save(f, output + ".failed.xlsx");
         return ExcelReport.Save(l, output);
     }
 }

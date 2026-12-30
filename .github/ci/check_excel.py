@@ -21,4 +21,14 @@ d = wb["UYSAX_PXX"]
 assert [c.value for c in d[1]] == ["카테고리", "패밀리명", "타입명", "배치개수"]
 assert d["C2"].value == "=T0" and d["C2"].data_type in ("s", "f") and d["D2"].value == 0
 assert d.max_row == 3001
+
+e = load_workbook(sys.argv[1] + ".empty.xlsx")
+assert e.sheetnames == ["Summary"] and e["Summary"].max_row == 1 and e["Summary"]["F1"].value == "상태"
+print("empty: OK")
+f = load_workbook(sys.argv[1] + ".failed.xlsx")
+assert len(f.sheetnames) == 61 and f["Summary"].max_row == 61
+for i, r in enumerate(f["Summary"].iter_rows(min_row=2)):
+    assert r[0].value == "-" and r[5].value == f"error {i}" == f[r[3].value]["B2"].value
+    assert r[3].hyperlink.location == f"'{r[3].value}'!A1"
+print("all failed x60: OK")
 print("EXCEL TEST OK")

@@ -118,18 +118,16 @@ namespace FamilyExcelExporter
 
                 cancelled = results.Count < files.Length;
 
-                if (results.Count > 0)
+                // 처리 결과가 0건이어도 Summary 시트가 있는 엑셀을 저장
+                progress.ReportSaving(results.Count);
+                try
                 {
-                    progress.ReportSaving(results.Count);
-                    try
-                    {
-                        savedPath = ExcelReport.Save(results, excelPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        saveError = ex.Message;
-                        log.Write(excelPath, "엑셀 저장 실패: " + ex);
-                    }
+                    savedPath = ExcelReport.Save(results, excelPath);
+                }
+                catch (Exception ex)
+                {
+                    saveError = ex.Message;
+                    log.Write(excelPath, "엑셀 저장 실패: " + ex);
                 }
             }
 
@@ -148,8 +146,7 @@ namespace FamilyExcelExporter
             if (cancelled) sb.AppendLine("취소로 미처리: " + (total - results.Count) + "개");
             sb.AppendLine();
             if (savedPath != null) sb.AppendLine("엑셀: " + savedPath);
-            else if (saveError != null) sb.AppendLine("엑셀 저장 실패: " + saveError);
-            else sb.AppendLine("처리된 파일이 없어 엑셀을 만들지 않았습니다.");
+            else sb.AppendLine("엑셀 저장 실패: " + saveError);
             if (log.Created) sb.AppendLine("실패 로그: " + log.FilePath);
             if (log.WriteError != null) sb.AppendLine("로그 기록 실패: " + log.WriteError);
 
@@ -247,6 +244,9 @@ namespace FamilyExcelExporter
         private readonly RevitApp _app;
         private readonly FailureLog _log;
         private readonly List<string> _messages = new List<string>();
+        private readonly List<Document> _unclosed = new List<Document>();
+        private readonly string _tempFolder =
+            Path.Combine(Path.GetTempPath(), "FamilyExcelExporter_" + Guid.NewGuid().ToString("N"));
 
         public RevitFileAnalyzer(UIApplication uiapp, FailureLog log)
         {
@@ -254,66 +254,132 @@ namespace FamilyExcelExporter
             _app = uiapp.Application;
             _log = log;
             _uiapp.DialogBoxShowing += OnDialogBoxShowing;
-            _app.FailuresProcessing += OnFailuresProcessing;
+            try
+            {
+                _app.FailuresProcessing += OnFailuresProcessing;
+            }
+            catch
+            {
+                _uiapp.DialogBoxShowing -= OnDialogBoxShowing;
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            _uiapp.DialogBoxShowing -= OnDialogBoxShowing;
-            _app.FailuresProcessing -= OnFailuresProcessing;
+            try
+            {
+                RetryUnclosed();
+                DeleteTemp();
+            }
+            finally
+            {
+                try
+                {
+                    _uiapp.DialogBoxShowing -= OnDialogBoxShowing;
+                }
+                finally
+                {
+                    _app.FailuresProcessing -= OnFailuresProcessing;
+                }
+            }
         }
 
         public FileResult Analyze(string path)
         {
             var result = new FileResult { FileName = Path.GetFileNameWithoutExtension(path) };
             Document doc = null;
-            bool openedHere = false;
+            RetryUnclosed();
             _messages.Clear();
 
             try
             {
-                doc = FindOpenDocument(path);
-                if (doc == null)
-                {
-                    doc = OpenDocument(path);
-                    openedHere = true;
-                }
+                doc = OpenFromDisk(path);
                 if (doc == null) throw new InvalidOperationException("파일을 열 수 없습니다.");
                 Extract(doc, result);
             }
             catch (Exception ex)
             {
-                result.Rows.Clear();
-                result.GroupKey = "";
-                result.Error = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
-                string detail = ex.GetType().Name + ": " + ex.Message;
-                if (_messages.Count > 0) detail += "\n열기 중 메시지: " + string.Join(" / ", _messages.Distinct());
-                _log.Write(path, detail);
+                Fail(result, path, string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message,
+                    ex.GetType().Name + ": " + ex.Message);
             }
             finally
             {
-                if (openedHere && doc != null)
+                if (doc != null)
                 {
-                    try
+                    string closeError = TryClose(doc);
+                    if (closeError != null)
                     {
-                        doc.Close(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Write(path, "파일 닫기 실패: " + ex.Message);
+                        _unclosed.Add(doc);
+                        Fail(result, path, "파일 닫기 실패: " + closeError, "파일 닫기 실패: " + closeError);
                     }
                 }
+                DeleteTemp();
             }
             return result;
         }
 
-        private Document FindOpenDocument(string path)
+        // 결과 상태(Summary)와 실패 로그를 항상 함께 기록
+        private void Fail(FileResult result, string path, string error, string detail)
         {
-            foreach (Document d in _app.Documents)
+            result.Rows.Clear();
+            result.GroupKey = "";
+            result.Error = result.Error == null ? error : result.Error + " / " + error;
+            if (_messages.Count > 0) detail += "\n표시된 메시지: " + string.Join(" / ", _messages.Distinct());
+            _log.Write(path, detail);
+        }
+
+        // 성공 시 null, 실패 시 사유 반환 (Close는 예외 없이 false를 반환할 수도 있음)
+        private static string TryClose(Document doc)
+        {
+            try
             {
-                if (string.Equals(d.PathName, path, StringComparison.OrdinalIgnoreCase)) return d;
+                return doc.Close(false) ? null : "Revit이 문서를 닫지 않았습니다.";
             }
-            return null;
+            catch (Exception ex)
+            {
+                return string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+            }
+        }
+
+        // 닫히지 않은 문서는 다음 파일을 열기 전과 종료 시 다시 닫아 메모리 누적 방지
+        private void RetryUnclosed()
+        {
+            _unclosed.RemoveAll(d => TryClose(d) == null);
+        }
+
+        // 항상 디스크에 저장된 내용을 분석. 이미 열린 문서는 건드리지 않고 임시 복사본을 사용
+        private Document OpenFromDisk(string path)
+        {
+            List<Document> before = _app.Documents.Cast<Document>().ToList();
+            if (before.Any(d => string.Equals(d.PathName, path, StringComparison.OrdinalIgnoreCase)))
+                return OpenDocument(CopyToTemp(path));
+
+            Document doc = OpenDocument(path);
+            // 드라이브 문자/UNC처럼 경로 표기만 다른 열린 문서가 반환된 경우
+            return doc != null && before.Any(d => d.Equals(doc)) ? OpenDocument(CopyToTemp(path)) : doc;
+        }
+
+        private string CopyToTemp(string path)
+        {
+            Directory.CreateDirectory(_tempFolder);
+            string copy = Path.Combine(_tempFolder, Path.GetFileName(path));
+            using (var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var target = new FileStream(copy, FileMode.Create, FileAccess.Write))
+            {
+                source.CopyTo(target);
+            }
+            return copy;
+        }
+
+        private void DeleteTemp()
+        {
+            try
+            {
+                if (Directory.Exists(_tempFolder)) Directory.Delete(_tempFolder, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private Document OpenDocument(string path)
