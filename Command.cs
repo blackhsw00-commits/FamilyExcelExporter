@@ -502,10 +502,29 @@ namespace FamilyExcelExporter
             if (category == null || category.CategoryType != CategoryType.Model) return false;
             if (et is RevitLinkType || et is CADLinkType || et is GroupType) return false;
 
+            // Project Browser의 '패밀리' 목록에 없는 항목 제외
+            if (et is ImageType || et is PointCloudType || et is AssemblyType
+                || et is Autodesk.Revit.DB.Mechanical.HVACLoadType
+                || et is Autodesk.Revit.DB.Electrical.DistributionSysType
+                || et is Autodesk.Revit.DB.Electrical.VoltageType) return false;
+            if (string.IsNullOrWhiteSpace(et.FamilyName)) return false;
+
+            // 패밀리의 카테고리는 모두 내장(음수 ID). 양수 ID는 DWG 등 가져온 파일이 만든 카테고리
             int id = category.Id.IntegerValue;
+            if (id >= 0) return false;
+            if (!(et is FamilySymbol) && (IsCadName(et.Name) || IsCadName(et.FamilyName))) return false;
+
             return id != (int)BuiltInCategory.OST_RvtLinks
+                && id != (int)BuiltInCategory.OST_ImportObjectStyles
+                && id != (int)BuiltInCategory.OST_RasterImages
                 && id != (int)BuiltInCategory.OST_DetailComponents
                 && id != (int)BuiltInCategory.OST_IOSModelGroups;
+        }
+
+        private static bool IsCadName(string name)
+        {
+            return name != null && new[] { ".dwg", ".dxf", ".dgn", ".sat", ".skp", ".3dm" }
+                .Any(x => name.EndsWith(x, StringComparison.OrdinalIgnoreCase));
         }
 
         // 파일 열기 중 나타나는 창 자동 닫기
