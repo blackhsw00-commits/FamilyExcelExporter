@@ -82,6 +82,9 @@ namespace FamilyExcelExporter
                     .ToArray();
             }
 
+            HashSet<FamilyKind> kinds = KindDialog.Ask(owner);
+            if (kinds == null) return Result.Cancelled;
+
             using (var save = new WF.SaveFileDialog())
             {
                 save.Title = "엑셀 저장 위치 지정";
@@ -108,7 +111,7 @@ namespace FamilyExcelExporter
 
             using (var progress = new ProgressWindow(files.Length))
             {
-                using (analyzer = new RevitFileAnalyzer(uiapp, log))
+                using (analyzer = new RevitFileAnalyzer(uiapp, log, kinds))
                 {
                     for (int i = 0; i < files.Length && !progress.CancelRequested; i++)
                     {
@@ -202,6 +205,68 @@ namespace FamilyExcelExporter
     }
 
     // =====================================================================
+    // 추출 대상 선택
+    // =====================================================================
+    public enum FamilyKind { None, Loadable, InPlace, System, Detail, Cad, Other }
+
+    public static class KindDialog
+    {
+        // Revit을 종료할 때까지 마지막 선택 유지
+        private static HashSet<FamilyKind> _last = new HashSet<FamilyKind>
+        {
+            FamilyKind.Loadable, FamilyKind.InPlace, FamilyKind.System
+        };
+
+        // 취소 시 null
+        public static HashSet<FamilyKind> Ask(WF.IWin32Window owner)
+        {
+            var items = new[]
+            {
+                Tuple.Create(FamilyKind.Loadable, "로드 가능 패밀리"),
+                Tuple.Create(FamilyKind.InPlace, "내부편집 패밀리"),
+                Tuple.Create(FamilyKind.System, "시스템 패밀리 (벽, 바닥, 배관, 덕트 등)"),
+                Tuple.Create(FamilyKind.Detail, "상세 항목"),
+                Tuple.Create(FamilyKind.Cad, "DWG 등 CAD 파일"),
+                Tuple.Create(FamilyKind.Other, "기타 (그룹, 이미지, 점 구름, 조합, 설비 설정)")
+            };
+
+            using (var form = new WF.Form())
+            {
+                form.Text = "추출 대상 선택";
+                form.ClientSize = new SD.Size(380, 235);
+                form.FormBorderStyle = WF.FormBorderStyle.FixedDialog;
+                form.MaximizeBox = false;
+                form.MinimizeBox = false;
+                form.ShowInTaskbar = false;
+                form.StartPosition = WF.FormStartPosition.CenterScreen;
+                form.Font = new SD.Font("Malgun Gothic", 9f);
+
+                var ok = new WF.Button { Left = 180, Top = 192, Width = 90, Height = 28, Text = "확인", DialogResult = WF.DialogResult.OK };
+                var cancel = new WF.Button { Left = 276, Top = 192, Width = 90, Height = 28, Text = "취소", DialogResult = WF.DialogResult.Cancel };
+                var boxes = new List<WF.CheckBox>();
+                foreach (Tuple<FamilyKind, string> item in items)
+                {
+                    var box = new WF.CheckBox
+                    {
+                        Left = 18, Top = 14 + boxes.Count * 28, Width = 345, Height = 24,
+                        Text = item.Item2, Tag = item.Item1, Checked = _last.Contains(item.Item1)
+                    };
+                    box.CheckedChanged += (s, e) => ok.Enabled = boxes.Any(b => b.Checked);
+                    boxes.Add(box);
+                }
+                form.Controls.AddRange(boxes.ToArray());
+                form.Controls.AddRange(new WF.Control[] { ok, cancel });
+                form.AcceptButton = ok;
+                form.CancelButton = cancel;
+
+                if (form.ShowDialog(owner) != WF.DialogResult.OK) return null;
+                _last = new HashSet<FamilyKind>(boxes.Where(b => b.Checked).Select(b => (FamilyKind)b.Tag));
+                return _last;
+            }
+        }
+    }
+
+    // =====================================================================
     // 데이터
     // =====================================================================
     public sealed class TypeRow
@@ -266,13 +331,15 @@ namespace FamilyExcelExporter
         private readonly UIApplication _uiapp;
         private readonly RevitApp _app;
         private readonly FailureLog _log;
+        private readonly HashSet<FamilyKind> _kinds;
         private readonly List<string> _messages = new List<string>();
         private readonly List<UnclosedDocument> _unclosed = new List<UnclosedDocument>();
         private readonly string _tempFolder =
             Path.Combine(Path.GetTempPath(), "FamilyExcelExporter_" + Guid.NewGuid().ToString("N"));
 
-        public RevitFileAnalyzer(UIApplication uiapp, FailureLog log)
+        public RevitFileAnalyzer(UIApplication uiapp, FailureLog log, HashSet<FamilyKind> kinds)
         {
+            _kinds = kinds;
             _uiapp = uiapp;
             _app = uiapp.Application;
             _log = log;
@@ -454,7 +521,7 @@ namespace FamilyExcelExporter
             return _app.OpenDocumentFile(ModelPathUtils.ConvertUserVisiblePathToModelPath(path), options);
         }
 
-        private static void Extract(Document doc, FileResult result)
+        private void Extract(Document doc, FileResult result)
         {
             var counts = new Dictionary<ElementId, int>();
             foreach (Element e in new FilteredElementCollector(doc).WhereElementIsNotElementType())
@@ -470,7 +537,7 @@ namespace FamilyExcelExporter
             var keys = new HashSet<string>(StringComparer.Ordinal);
             foreach (Element e in new FilteredElementCollector(doc).WhereElementIsElementType())
             {
-                if (!(e is ElementType et) || !IsTarget(et)) continue;
+                if (!(e is ElementType et) || !_kinds.Contains(Classify(et))) continue;
 
                 counts.TryGetValue(et.Id, out int count);
                 var row = new TypeRow
@@ -496,29 +563,33 @@ namespace FamilyExcelExporter
             result.GroupKey = string.Join("\n", keys.OrderBy(k => k, StringComparer.Ordinal));
         }
 
-        private static bool IsTarget(ElementType et)
+        private static FamilyKind Classify(ElementType et)
         {
             Category category = et.Category;
-            if (category == null || category.CategoryType != CategoryType.Model) return false;
-            if (et is RevitLinkType || et is CADLinkType || et is GroupType) return false;
+            if (category == null || category.CategoryType != CategoryType.Model) return FamilyKind.None;
 
-            // Project Browser의 '패밀리' 목록에 없는 항목 제외
-            if (et is ImageType || et is PointCloudType || et is AssemblyType
-                || et is Autodesk.Revit.DB.Mechanical.HVACLoadType
-                || et is Autodesk.Revit.DB.Electrical.DistributionSysType
-                || et is Autodesk.Revit.DB.Electrical.VoltageType) return false;
-            if (string.IsNullOrWhiteSpace(et.FamilyName)) return false;
+            int id = category.Id.IntegerValue;
+            if (et is RevitLinkType || id == (int)BuiltInCategory.OST_RvtLinks) return FamilyKind.None;
 
             // 패밀리의 카테고리는 모두 내장(음수 ID). 양수 ID는 DWG 등 가져온 파일이 만든 카테고리
-            int id = category.Id.IntegerValue;
-            if (id >= 0) return false;
-            if (!(et is FamilySymbol) && (IsCadName(et.Name) || IsCadName(et.FamilyName))) return false;
+            var symbol = et as FamilySymbol;
+            if (et is CADLinkType || id >= 0 || id == (int)BuiltInCategory.OST_ImportObjectStyles
+                || (symbol == null && (IsCadName(et.Name) || IsCadName(et.FamilyName)))) return FamilyKind.Cad;
 
-            return id != (int)BuiltInCategory.OST_RvtLinks
-                && id != (int)BuiltInCategory.OST_ImportObjectStyles
-                && id != (int)BuiltInCategory.OST_RasterImages
-                && id != (int)BuiltInCategory.OST_DetailComponents
-                && id != (int)BuiltInCategory.OST_IOSModelGroups;
+            if (id == (int)BuiltInCategory.OST_DetailComponents) return FamilyKind.Detail;
+            if (symbol != null) return symbol.Family.IsInPlace ? FamilyKind.InPlace : FamilyKind.Loadable;
+
+            // Project Browser의 '패밀리' 목록에 없는 항목
+            if (et is GroupType || et is ImageType || et is PointCloudType || et is AssemblyType
+                || et is Autodesk.Revit.DB.Electrical.DistributionSysType
+                || et is Autodesk.Revit.DB.Electrical.VoltageType
+                || id == (int)BuiltInCategory.OST_IOSModelGroups
+                || id == (int)BuiltInCategory.OST_RasterImages
+                || id == (int)BuiltInCategory.OST_HVAC_Load_Space_Types
+                || id == (int)BuiltInCategory.OST_HVAC_Load_Building_Types
+                || string.IsNullOrWhiteSpace(et.FamilyName)) return FamilyKind.Other;
+
+            return FamilyKind.System;
         }
 
         private static bool IsCadName(string name)
