@@ -1,0 +1,3 @@
+if not exist "$(AppData)\Autodesk\Revit\Addins\2023\FamilyExcelExporter" mkdir "$(AppData)\Autodesk\Revit\Addins\2023\FamilyExcelExporter"
+copy /Y "$(ProjectDir)FamilyExcelExporter.addin" "$(AppData)\Autodesk\Revit\Addins\2023"
+copy /Y "$(TargetDir)*.dll" "$(AppData)\Autodesk\Revit\Addins\2023\FamilyExcelExporter"
